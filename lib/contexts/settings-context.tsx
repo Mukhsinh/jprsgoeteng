@@ -1,6 +1,6 @@
 'use client'
 
-import React, { createContext, useContext, useEffect, useState, useCallback } from 'react'
+import React, { createContext, useContext, useEffect, useState, useCallback, useMemo } from 'react'
 import { Settings, getSettings, updateSettings as updateSettingsService } from '@/lib/services/settings.service'
 
 interface SettingsContextValue {
@@ -13,42 +13,64 @@ interface SettingsContextValue {
 
 const SettingsContext = createContext<SettingsContextValue | undefined>(undefined)
 
-// Simple cache (10 minutes TTL — settings rarely change)
+// Memory + localStorage SWR cache (10 minutes TTL — settings rarely change)
 let settingsCache: Settings | null = null
 let cacheTimestamp = 0
 const CACHE_TTL = 10 * 60 * 1000 // 10 minutes
+const STORAGE_KEY = 'jaspel_settings_cache_v1'
 
-// Simplified settings provider - no complex retry logic
+function readPersistedSettings(): { data: Settings; ts: number } | null {
+  if (typeof window === 'undefined') return null
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    if (parsed?.data && typeof parsed.ts === 'number') {
+      return parsed
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null
+}
+
+function writePersistedSettings(data: Settings) {
+  if (typeof window === 'undefined') return
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ data, ts: Date.now() }))
+  } catch {
+    // ignore quota errors
+  }
+}
+
 export function SettingsProvider({ children }: { children: React.ReactNode }) {
-  const [settings, setSettings] = useState<Settings | null>(settingsCache)
-  const [loading, setLoading] = useState(false) // Start as false to prevent loading loop
+  const [settings, setSettings] = useState<Settings | null>(() => settingsCache)
+  const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  // Simplified load settings
-  const loadSettings = useCallback(async (forceRefresh = false) => {
+  const loadSettings = useCallback(async (forceRefresh = false, silent = false) => {
     try {
-      // Check cache first
       if (!forceRefresh && settingsCache && Date.now() - cacheTimestamp < CACHE_TTL) {
         setSettings(settingsCache)
         return
       }
 
-      setLoading(true)
+      if (!silent) setLoading(true)
       const { data, error: fetchError } = await getSettings()
 
       if (data && !fetchError) {
         settingsCache = data
         cacheTimestamp = Date.now()
+        writePersistedSettings(data)
         setSettings(data)
       }
     } catch (err) {
       console.warn('Settings load failed (non-critical):', err)
     } finally {
-      setLoading(false)
+      if (!silent) setLoading(false)
     }
   }, [])
 
-  // Update settings
   const updateSettings = useCallback(async (newSettings: Partial<Settings>) => {
     try {
       setLoading(true)
@@ -56,6 +78,7 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
 
       if (result.success) {
         settingsCache = null
+        cacheTimestamp = 0
         await loadSettings(true)
         return { success: true, error: null }
       } else {
@@ -71,26 +94,45 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
     }
   }, [loadSettings])
 
-  // Refresh settings
   const refreshSettings = useCallback(async () => {
     settingsCache = null
-    await loadSettings(true)
+    cacheTimestamp = 0
+    await loadSettings(true, true)
   }, [loadSettings])
 
-  // Simple initialization - load once when mounted
+  // Hydrate immediately from localStorage (0ms) and revalidate silently if stale
   useEffect(() => {
-    if (typeof window !== 'undefined' && !settingsCache) {
-      loadSettings()
+    if (typeof window === 'undefined') return
+
+    const persisted = readPersistedSettings()
+    if (persisted) {
+      settingsCache = persisted.data
+      cacheTimestamp = persisted.ts
+      setSettings(persisted.data)
+      if (Date.now() - persisted.ts >= CACHE_TTL) {
+        loadSettings(true, true)
+      }
+    } else if (!settingsCache) {
+      loadSettings(false, true)
     }
+
+    const handleSidebarRefresh = () => {
+      settingsCache = null
+      cacheTimestamp = 0
+      try { localStorage.removeItem(STORAGE_KEY) } catch {}
+      loadSettings(true, true)
+    }
+    window.addEventListener('sidebar-refresh', handleSidebarRefresh)
+    return () => window.removeEventListener('sidebar-refresh', handleSidebarRefresh)
   }, [loadSettings])
 
-  const value: SettingsContextValue = {
+  const value = useMemo<SettingsContextValue>(() => ({
     settings,
     loading,
     error,
     updateSettings,
     refreshSettings
-  }
+  }), [settings, loading, error, updateSettings, refreshSettings])
 
   return (
     <SettingsContext.Provider value={value}>
@@ -99,7 +141,6 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
   )
 }
 
-// Hook untuk menggunakan settings context
 export function useSettings() {
   const context = useContext(SettingsContext)
 

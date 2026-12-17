@@ -1,6 +1,6 @@
 -- ============================================================================
 -- PINTAR JP (JASPEL Enterprise) — Consolidated Production Database Schema
--- Target Supabase Project: ixhuwepkftollytftfkf
+-- Target Supabase Project: jlxwiihyhkmkcxmhitxs
 -- Aligned with DOCS/DATABASE_SCHEMA.md, all migrations, and application code
 -- ============================================================================
 

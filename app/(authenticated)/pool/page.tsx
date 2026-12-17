@@ -48,31 +48,32 @@ export default function PoolManagementPage() {
     try {
       const supabase = createClient()
 
-      // Fetch user role
-      const { data: { user } } = await supabase.auth.getUser()
+      // Use 0ms local getSession() + fetch pools in parallel (eliminates remote auth.getUser() waterfall)
+      const [sessionRes, poolsRes] = await Promise.all([
+        supabase.auth.getSession(),
+        supabase.from('t_pool').select('*').order('period', { ascending: false }),
+      ])
+
+      const user = sessionRes.data?.session?.user
       if (user) {
         if (isSuperAdmin(user as any)) {
           setUserRole('superadmin')
         } else if (isUnitManager(user as any)) {
           setUserRole('unit_manager')
         } else {
-          // Fallback to m_employees table for other roles
-          const { data: employeeData } = await supabase
+          // Fallback to m_employees table for other roles (non-blocking)
+          supabase
             .from('m_employees')
             .select('role')
             .eq('user_id', user.id)
-            .single()
-
-          if (employeeData) {
-            setUserRole(employeeData.role)
-          }
+            .maybeSingle()
+            .then(({ data: employeeData }) => {
+              if (employeeData) setUserRole(employeeData.role)
+            })
         }
       }
 
-      const { data, error } = await supabase
-        .from('t_pool')
-        .select('*')
-        .order('period', { ascending: false })
+      const { data, error } = poolsRes
 
       if (error) throw error
       setPools(data || [])
@@ -124,8 +125,9 @@ export default function PoolManagementPage() {
 
     try {
       const supabase = createClient()
-      // Get current user
-      const { data: { user } } = await supabase.auth.getUser()
+      // Get current user locally (0ms)
+      const { data: { session } } = await supabase.auth.getSession()
+      const user = session?.user
       if (!user) throw new Error('Pengguna tidak terautentikasi')
 
       const { data: employee } = await supabase

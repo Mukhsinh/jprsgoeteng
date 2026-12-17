@@ -1,7 +1,7 @@
 'use client'
 
 import { useState, useEffect, Suspense } from 'react'
-import { useSearchParams } from 'next/navigation'
+import { useSearchParams, useRouter } from 'next/navigation'
 import { createClient } from '@/lib/supabase/client'
 import { Loader2, Eye, EyeOff, Mail, Lock, MessageCircle } from 'lucide-react'
 import { useSettings } from '@/lib/contexts/settings-context'
@@ -19,20 +19,21 @@ function getErrorMessage(code: string | null): string | null {
 }
 
 function LoginForm() {
-  const { settings, loading: settingsLoading } = useSettings()
+  const { settings } = useSettings()
+  const router = useRouter()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)
   const [isLoading, setIsLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [isMounted, setIsMounted] = useState(false)
   const searchParams = useSearchParams()
 
   useEffect(() => {
-    setIsMounted(true)
     const code = searchParams.get('reason') || searchParams.get('error')
     if (code) setError(getErrorMessage(code))
-  }, [searchParams])
+    // Pre-warm dashboard route bundle while user types credentials
+    router.prefetch('/dashboard')
+  }, [searchParams, router])
 
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault()
@@ -45,11 +46,11 @@ function LoginForm() {
 
       let normalizedEmail = email.trim().toLowerCase()
       if (normalizedEmail === 'admin' || normalizedEmail === 'superadmin') {
-        normalizedEmail = 'admin@sungaipenuh.com'
+        normalizedEmail = 'admin@goetengrs.com'
       } else if (normalizedEmail.endsWith('@sungaipenuh.local')) {
         normalizedEmail = normalizedEmail.replace('@sungaipenuh.local', '@sungaipenuh.com')
       } else if (!normalizedEmail.includes('@')) {
-        normalizedEmail = `${normalizedEmail}@sungaipenuh.com`
+        normalizedEmail = `${normalizedEmail}@goetengrs.com`
       }
 
       // Proactively clear any stale local session before signing in (no remote call)
@@ -108,7 +109,9 @@ function LoginForm() {
         return
       }
 
-      window.location.href = '/dashboard'
+      // Fast SPA navigation to pre-warmed /dashboard (avoids full browser reload)
+      router.replace('/dashboard')
+      router.refresh()
     } catch (err: any) {
       console.error('[LOGIN] Unexpected error:', err)
       setError('Terjadi kesalahan sistem: ' + (err.message || 'Silakan coba lagi'))
@@ -118,17 +121,9 @@ function LoginForm() {
 
   const waUrl = `https://wa.me/6285726112001?text=${encodeURIComponent('Halo, saya memerlukan bantuan untuk mengakses aplikasi JASPEL. Mohon bantuannya.')}`
 
-  if (!isMounted || settingsLoading) {
-    return (
-      <div className="h-screen flex items-center justify-center bg-gray-50/50">
-        <Loader2 className="w-8 h-8 text-blue-500 animate-spin" />
-      </div>
-    )
-  }
-
   const companyInfo = settings?.companyInfo
   const logoSrc = companyInfo?.logo || "/logo.png"
-  const orgName = companyInfo?.name || "RS Sungai Bahar"
+  const orgName = companyInfo?.name || "JASPEL Enterprise"
 
   return (
     <div className="h-screen flex flex-col items-center justify-center bg-gray-50/50 p-2 font-sans overflow-hidden">

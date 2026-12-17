@@ -106,31 +106,37 @@ export async function middleware(request: NextRequest) {
     let user: any = rawToken ? decodeJwtPayload(rawToken) : null
     let userError: any = null
 
-    // Create supabase client (lazy-used for token refresh fallback or DB lookup on cache miss)
-    const supabase = createServerClient(
-      process.env.NEXT_PUBLIC_SUPABASE_URL!,
-      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-      {
-        cookies: {
-          getAll() {
-            return allCookies
-          },
-          setAll(cookiesToSet: { name: string; value: string; options?: CookieOptions }[]) {
-            try {
-              cookiesToSet.forEach(({ name, value }) => request.cookies.set(name, value))
-              response = NextResponse.next({
-                request,
-              })
-              cookiesToSet.forEach(({ name, value, options }) =>
-                response.cookies.set(name, value, options)
-              )
-            } catch (e) {
-              // Ignore cookie setting errors in middleware
-            }
-          },
-        },
+    // Lazy Supabase client factory (avoids allocating SSR client on 0ms local JWT fast-path)
+    let _supabase: ReturnType<typeof createServerClient> | null = null
+    const getSupabase = () => {
+      if (!_supabase) {
+        _supabase = createServerClient(
+          process.env.NEXT_PUBLIC_SUPABASE_URL!,
+          process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
+          {
+            cookies: {
+              getAll() {
+                return allCookies
+              },
+              setAll(cookiesToSet: { name: string; value: string; options?: CookieOptions }[]) {
+                try {
+                  cookiesToSet.forEach(({ name, value }) => request.cookies.set(name, value))
+                  response = NextResponse.next({
+                    request,
+                  })
+                  cookiesToSet.forEach(({ name, value, options }) =>
+                    response.cookies.set(name, value, options)
+                  )
+                } catch (e) {
+                  // Ignore cookie setting errors in middleware
+                }
+              },
+            },
+          }
+        )
       }
-    )
+      return _supabase
+    }
 
     // 2. Fast-path public routes BEFORE any remote Supabase Auth API call
     // Prevents 429 AuthApiError storms on /login when stale/expired cookies exist
@@ -152,7 +158,7 @@ export async function middleware(request: NextRequest) {
 
     // Only hit remote Supabase Auth API when local JWT is missing or expired (needs refresh) on protected routes
     if (!user && rawToken) {
-      const authRes = await supabase.auth.getUser()
+      const authRes = await getSupabase().auth.getUser()
       user = authRes.data?.user || null
       userError = authRes.error || null
     }
@@ -201,8 +207,8 @@ export async function middleware(request: NextRequest) {
       const appMeta = session.user.app_metadata || {}
 
       const rawRole = (appMeta.role || userMeta.role || '').toString().toLowerCase()
-      const isAdmin = rawRole === 'superadmin' || rawRole === 'admin' || session.user.email === 'admin@sungaipenuh.com'
-      const isKepegawaianAdmin = rawRole === 'superadmin_kepegawaian' || session.user.email === 'pegawai@sungaipenuh.com'
+      const isAdmin = rawRole === 'superadmin' || rawRole === 'admin' || session.user.email === 'admin@goetengrs.com' || session.user.email === 'admin@sungaipenuh.com'
+      const isKepegawaianAdmin = rawRole === 'superadmin_kepegawaian' || session.user.email === 'pegawai@goetengrs.com' || session.user.email === 'pegawai@sungaipenuh.com'
 
       if (isAdmin) {
         employeeData = {
@@ -218,6 +224,7 @@ export async function middleware(request: NextRequest) {
         employeeCache.set(session.user.id, employeeData)
       } else {
         // 2. Fetch employee record for non-admin users - try user_id first, then email
+        const supabase = getSupabase()
         let { data: employee, error: employeeError } = await supabase
           .from('m_employees')
           .select('id, role, is_active')

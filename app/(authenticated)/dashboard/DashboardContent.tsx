@@ -39,26 +39,40 @@ export async function DashboardContent({
       redirect('/login')
     }
 
-    const employeeResult = await supabase
-      .from('m_employees')
-      .select(`
-        id, 
-        full_name, 
-        role, 
-        unit_id,
-        m_units!m_employees_unit_id_fkey (
-          name
-        )
-      `)
-      .eq('user_id', user.id)
-      .maybeSingle()
-
-    let { data: employee, error } = employeeResult
-
     const superAdmin = isSuperAdmin(user as any)
     const superAdminKepegawaian = isSuperAdminKepegawaian(user as any)
     const hasSuperDashboardAccess = isPegawaiAdmin(user as any)
     const unitManager = isUnitManager(user as any)
+
+    // Parallelize initial employee lookup, default period lookup, and unit list (cached)
+    const [employeeResult, defaultPeriodKey, cachedUnits] = await Promise.all([
+      getOrSetCache(`emp_profile:${user.id}`, 60_000, async () => {
+        return await supabase
+          .from('m_employees')
+          .select(`
+            id, 
+            full_name, 
+            role, 
+            unit_id,
+            m_units!m_employees_unit_id_fkey (
+              name
+            )
+          `)
+          .eq('user_id', user.id)
+          .maybeSingle()
+      }),
+      getOrSetCache('dashboard:default_period_key', 60_000, async () => {
+        return await DashboardService.getDefaultPeriodKey(supabase)
+      }),
+      hasSuperDashboardAccess
+        ? getOrSetCache('m_units:id_name_ordered', 5 * 60_000, async () => {
+            const { data: unitsData } = await supabase.from('m_units').select('id, name').order('name')
+            return unitsData || []
+          })
+        : Promise.resolve([] as any[]),
+    ])
+
+    let { data: employee, error } = employeeResult
 
     if (error || !employee) {
       if (hasSuperDashboardAccess) {
@@ -87,7 +101,7 @@ export async function DashboardContent({
     const unitData = employee.m_units as any
     const unitName = unitData?.name || 'Unit tidak diketahui'
 
-    let units: any[] = []
+    let units: any[] = cachedUnits
     let stats
     let employeeStats: any = null
     let topPerformers: any[] = []
@@ -99,44 +113,36 @@ export async function DashboardContent({
 
     // Determine which unit ID to use for stats
     const effectiveUnitId = unitManager ? employee.unit_id : unitId
-
-    const defaultPeriodKey = await DashboardService.getDefaultPeriodKey(supabase)
+    const shouldFetchUnitPerf = employee.role === 'superadmin' || employee.role === 'superadmin_kepegawaian'
 
     if (hasSuperDashboardAccess || unitManager) {
       try {
-        if (hasSuperDashboardAccess) {
-          units = await getOrSetCache('m_units:id_name_ordered', 5 * 60_000, async () => {
-            const { data: unitsData } = await supabase.from('m_units').select('id, name').order('name')
-            return unitsData || []
-          })
-        }
-
-        // Parallel data loading for dashboard
+        // Run ALL dashboard queries (including unit performance) in a single parallel batch
         const [
           dashboardStats,
           topPerformersData,
           worstPerformersData,
           performanceTrendData,
           kpiDistributionData,
+          unitPerformanceData,
         ] = await Promise.allSettled([
           DashboardService.getDashboardStats(effectiveUnitId, period, year),
           DashboardService.getTopPerformers(5, effectiveUnitId, period, year),
           DashboardService.getWorstPerformers(5, effectiveUnitId, period, year),
           DashboardService.getPerformanceTrend(6, effectiveUnitId, period, year),
-          DashboardService.getKPIDistribution(effectiveUnitId, period, year)
+          DashboardService.getKPIDistribution(effectiveUnitId, period, year),
+          shouldFetchUnitPerf ? DashboardService.getUnitPerformance(period, year) : Promise.resolve([]),
         ])
 
-        // Process results with fallbacks
-        stats = dashboardStats.status === 'fulfilled' ? dashboardStats.value : await DashboardService.getDashboardStats(effectiveUnitId, period, year)
+        // Process results with non-blocking fallbacks
+        stats = dashboardStats.status === 'fulfilled'
+          ? dashboardStats.value
+          : { totalEmployees: 0, totalUnits: 0, avgScore: 0, completionRate: 0, trends: { employees: 0, score: 0, completion: 0 } }
         topPerformers = topPerformersData.status === 'fulfilled' ? topPerformersData.value : []
         worstPerformers = worstPerformersData.status === 'fulfilled' ? worstPerformersData.value : []
         performanceTrend = performanceTrendData.status === 'fulfilled' ? performanceTrendData.value : []
         kpiDistribution = kpiDistributionData.status === 'fulfilled' ? kpiDistributionData.value : []
-
-        if (employee.role === 'superadmin' || employee.role === 'superadmin_kepegawaian') {
-          const unitPerformanceRes = await DashboardService.getUnitPerformance(period, year)
-          unitPerformance = unitPerformanceRes
-        }
+        unitPerformance = unitPerformanceData.status === 'fulfilled' ? unitPerformanceData.value : []
       } catch (serviceError) {
         console.error('Dashboard service error:', serviceError)
         stats = {

@@ -72,20 +72,20 @@ export default function UnitsPage() {
   // Debounce search term to reduce API calls
   const debouncedSearchTerm = useDebounce(searchTerm, 400)
 
-  // Load available periods
+  // Load available periods (runs once on mount, not on every period switch)
   const loadPeriods = useCallback(async () => {
     try {
       const res = await getUnitPeriodsAction()
       if (res.data && res.data.length > 0) {
         setPeriods(res.data)
-        if (!res.data.some(p => p.period === selectedPeriod)) {
-          setSelectedPeriod(res.data[0].period)
-        }
+        setSelectedPeriod((prev) =>
+          res.data!.some(p => p.period === prev) ? prev : res.data![0].period
+        )
       }
     } catch (err) {
       console.error('Failed to load unit periods:', err)
     }
-  }, [selectedPeriod])
+  }, [])
 
   useEffect(() => {
     loadPeriods()

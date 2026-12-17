@@ -4,32 +4,30 @@ import { redirect } from 'next/navigation'
 import { isRedirectError } from 'next/dist/client/components/redirect-error'
 import AssessmentPageContent from '@/components/assessment/AssessmentPageContent'
 import { getAuthenticatedUser } from '@/lib/supabase/auth-helper'
+import { getOrSetCache } from '@/lib/utils/server-cache'
 
 export const dynamic = 'force-dynamic'
 export const revalidate = 0
 
 async function getAvailablePeriods(supabase: any): Promise<string[]> {
   try {
-    // Query periods from t_employee_periods first to prioritize locked and active employee periods matching /pegawai
-    const { data: empPeriods } = await supabase
-      .from('t_employee_periods')
-      .select('period')
-      .order('period', { ascending: false })
+    return await getOrSetCache('assessment:available_periods', 30_000, async () => {
+      // Parallelize t_employee_periods and t_pool queries
+      const [{ data: empPeriods }, { data: poolData }] = await Promise.all([
+        supabase.from('t_employee_periods').select('period').order('period', { ascending: false }),
+        supabase.from('t_pool').select('period').order('period', { ascending: false }),
+      ])
 
-    const { data: poolData } = await supabase
-      .from('t_pool')
-      .select('period')
-      .order('period', { ascending: false })
+      const periodsSet = new Set<string>()
+      empPeriods?.forEach((item: any) => {
+        if (item.period) periodsSet.add(item.period)
+      })
+      poolData?.forEach((item: any) => {
+        if (item.period) periodsSet.add(item.period)
+      })
 
-    const periodsSet = new Set<string>()
-    empPeriods?.forEach((item: any) => {
-      if (item.period) periodsSet.add(item.period)
+      return Array.from(periodsSet).sort((a, b) => b.localeCompare(a))
     })
-    poolData?.forEach((item: any) => {
-      if (item.period) periodsSet.add(item.period)
-    })
-
-    return Array.from(periodsSet).sort((a, b) => b.localeCompare(a))
   } catch (error) {
     console.error('Exception in getAvailablePeriods:', error)
     return []
@@ -46,42 +44,64 @@ export default async function AssessmentPage() {
       redirect('/login')
     }
 
-    const availablePeriods = await getAvailablePeriods(supabase)
-
     const authRole = user.app_metadata?.role || user.user_metadata?.role || (user as any).role
-    let isSuperAdmin = authRole === 'superadmin' || authRole === 'admin' || user.email === 'admin@sungaipenuh.com'
+    let isSuperAdmin = authRole === 'superadmin' || authRole === 'admin' || user.email === 'admin@goetengrs.com' || user.email === 'admin@sungaipenuh.com'
 
-    const fetchClient = isSuperAdmin ? await createAdminClient() : supabase
+    const [adminClient, fetchClient] = await Promise.all([
+      createAdminClient(),
+      isSuperAdmin ? createAdminClient() : Promise.resolve(supabase),
+    ])
 
-    // Get current user's employee record with error handling
-    let currentEmployee: any = null
-    try {
-      const { data: byUserId } = await fetchClient
-        .from('m_employees')
-        .select('id, role, unit_id, full_name')
-        .eq('user_id', user.id)
-        .maybeSingle()
+    // Parallelize periods, employee lookup, and active units lookup into a single roundtrip
+    const [availablePeriods, empLookupResult, allActiveUnits] = await Promise.all([
+      getAvailablePeriods(adminClient),
+      getOrSetCache(`assessment_emp:${user.id}`, 60_000, async () => {
+        try {
+          const { data: byUserId } = await fetchClient
+            .from('m_employees')
+            .select('id, role, unit_id, full_name')
+            .eq('user_id', user.id)
+            .maybeSingle()
 
-      if (byUserId) {
-        currentEmployee = byUserId
-      } else if (user.email) {
-        const { data: empByEmail } = await fetchClient
-          .from('m_employees')
-          .select('id, role, unit_id, full_name, user_id')
-          .eq('email', user.email)
-          .maybeSingle()
+          if (byUserId) return byUserId
 
-        if (empByEmail) {
-          currentEmployee = empByEmail
-          if (!empByEmail.user_id) {
-            const adminClient = await createAdminClient()
-            await adminClient.from('m_employees').update({ user_id: user.id }).eq('id', empByEmail.id)
+          if (user.email) {
+            const { data: empByEmail } = await fetchClient
+              .from('m_employees')
+              .select('id, role, unit_id, full_name, user_id')
+              .eq('email', user.email)
+              .maybeSingle()
+
+            if (empByEmail) {
+              if (!empByEmail.user_id) {
+                await adminClient.from('m_employees').update({ user_id: user.id }).eq('id', empByEmail.id)
+              }
+              return empByEmail
+            }
           }
+        } catch (err) {
+          console.error('Error fetching employee record for assessment page:', err)
         }
-      }
-    } catch (err) {
-      console.error('Error fetching employee record for assessment page:', err)
-    }
+        return null
+      }),
+      getOrSetCache('assessment:active_units', 5 * 60_000, async () => {
+        try {
+          const { data: unitsData } = await adminClient
+            .from('m_units')
+            .select('id, name, code')
+            .eq('is_active', true)
+            .order('name')
+          return (unitsData || []).filter(
+            (u: any) => u.code?.toUpperCase() !== 'ADMIN' && u.name?.toUpperCase() !== 'SUPERADMIN'
+          )
+        } catch (e) {
+          console.error('Error fetching initial units on server:', e)
+          return []
+        }
+      }),
+    ])
+
+    let currentEmployee: any = empLookupResult ? { ...empLookupResult } : null
 
     if (!currentEmployee) {
       if (isSuperAdmin || authRole === 'admin') {
@@ -109,28 +129,12 @@ export default async function AssessmentPage() {
       currentEmployee.role = 'superadmin'
     }
 
-    // Fetch units on the server based on role (superadmin sees all, unit manager sees only their unit)
-    let initialAvailableUnits: { id: string; name: string }[] = []
-    try {
-      const unitsClient = await createAdminClient()
-      let unitsQuery = unitsClient
-        .from('m_units')
-        .select('id, name, code')
-        .eq('is_active', true)
-        .order('name')
-
-      if (currentEmployee.role === 'unit_manager' && currentEmployee.unit_id && currentEmployee.unit_id !== 'all') {
-        unitsQuery = unitsQuery.eq('id', currentEmployee.unit_id)
-      }
-
-      const { data: unitsData } = await unitsQuery
-
-      initialAvailableUnits = (unitsData || [])
-        .filter((u: any) => u.code?.toUpperCase() !== 'ADMIN' && u.name?.toUpperCase() !== 'SUPERADMIN')
-        .map(({ id, name }: any) => ({ id, name }))
-    } catch (e) {
-      console.error('Error fetching initial units on server:', e)
-    }
+    // Filter units in-memory based on role (0ms)
+    const initialAvailableUnits: { id: string; name: string }[] = (
+      currentEmployee.role === 'unit_manager' && currentEmployee.unit_id && currentEmployee.unit_id !== 'all'
+        ? allActiveUnits.filter((u: any) => u.id === currentEmployee.unit_id)
+        : allActiveUnits
+    ).map(({ id, name }: any) => ({ id, name }))
 
     return (
       <div className="container mx-auto px-4 py-8">

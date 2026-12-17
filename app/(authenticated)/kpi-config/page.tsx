@@ -73,10 +73,12 @@ export default function KPIConfigPage() {
     setMounted(true)
     const fetchUser = async () => {
       const supabase = createClient()
-      const { data: { user } } = await supabase.auth.getUser()
+      // Use 0ms local getSession() instead of remote auth.getUser()
+      const { data: { session } } = await supabase.auth.getSession()
+      const user = session?.user
       if (user) {
         const authRole = user.app_metadata?.role || user.user_metadata?.role
-        const isSuperAdmin = authRole === 'superadmin' || user.email === 'admin@sungaipenuh.com'
+        const isSuperAdmin = authRole === 'superadmin' || user.email === 'admin@goetengrs.com' || user.email === 'admin@sungaipenuh.com'
         const role = isSuperAdmin ? 'superadmin' : (authRole || 'employee')
 
         setUserMetadata({

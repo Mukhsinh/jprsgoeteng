@@ -113,13 +113,37 @@ function getMenuItems(role: string): MenuItem[] {
 const SIDEBAR_PROFILE_CACHE_KEY = 'jaspel_sidebar_profile_v1'
 const SIDEBAR_PROFILE_TTL_MS = 5 * 60 * 1000 // 5 minutes
 
-function useAuth() {
-  const [user, setUser] = useState<UserProfile | null>(null)
-  const [loading, setLoading] = useState(true)
+function useAuth(initialUser?: UserProfile | null) {
+  const [user, setUser] = useState<UserProfile | null>(() => {
+    if (initialUser) return initialUser
+    if (typeof window !== 'undefined') {
+      try {
+        const raw = sessionStorage.getItem(SIDEBAR_PROFILE_CACHE_KEY)
+        if (raw) {
+          const parsed = JSON.parse(raw)
+          if (parsed?.profile && Date.now() - (parsed.ts || 0) < SIDEBAR_PROFILE_TTL_MS) {
+            return parsed.profile
+          }
+        }
+      } catch {}
+    }
+    return null
+  })
+  const [loading, setLoading] = useState(!initialUser)
 
   useEffect(() => {
     ; (async () => {
       try {
+        // Fast-path: if server already provided superadmin/kepegawaian profile, cache and skip extra DB query
+        if (initialUser && (initialUser.role === 'superadmin' || initialUser.role === 'superadmin_kepegawaian')) {
+          try {
+            sessionStorage.setItem(SIDEBAR_PROFILE_CACHE_KEY, JSON.stringify({ id: initialUser.id, ts: Date.now(), profile: initialUser }))
+          } catch {}
+          setUser(initialUser)
+          setLoading(false)
+          return
+        }
+
         const supabase = createClient()
         // Try local getSession() first to avoid remote Auth API rate limit (429)
         const { data: { session }, error: sessionError } = await supabase.auth.getSession()
@@ -128,7 +152,7 @@ function useAuth() {
           return
         }
         let authUser: any = session?.user
-        if (!authUser) {
+        if (!authUser && !initialUser) {
           try {
             const { data: { user } } = await supabase.auth.getUser()
             if (user) authUser = user
@@ -137,13 +161,14 @@ function useAuth() {
           }
         }
 
-        if (authUser) {
+        const effectiveId = authUser?.id || initialUser?.id
+        if (effectiveId) {
           // Check sessionStorage cache first to avoid querying m_employees on every page reload
           try {
             const raw = sessionStorage.getItem(SIDEBAR_PROFILE_CACHE_KEY)
             if (raw) {
               const parsed = JSON.parse(raw)
-              if (parsed?.id === authUser.id && Date.now() - (parsed.ts || 0) < SIDEBAR_PROFILE_TTL_MS) {
+              if (parsed?.id === effectiveId && Date.now() - (parsed.ts || 0) < SIDEBAR_PROFILE_TTL_MS) {
                 setUser(parsed.profile)
                 setLoading(false)
                 return
@@ -151,14 +176,15 @@ function useAuth() {
             }
           } catch {}
 
-          const authRole = authUser.app_metadata?.role || authUser.user_metadata?.role
-          const isSuperAdmin = authRole === 'superadmin' || authUser.email === 'admin@sungaipenuh.com'
-          const isSuperAdminKepegawaian = authRole === 'superadmin_kepegawaian' || authUser.email === 'pegawai@sungaipenuh.com'
+          const authRole = authUser?.app_metadata?.role || authUser?.user_metadata?.role || initialUser?.role
+          const email = authUser?.email || initialUser?.email || ''
+          const isSuperAdmin = authRole === 'superadmin' || email === 'admin@goetengrs.com' || email === 'admin@sungaipenuh.com'
+          const isSuperAdminKepegawaian = authRole === 'superadmin_kepegawaian' || email === 'pegawai@goetengrs.com' || email === 'pegawai@sungaipenuh.com'
 
           const { data: emp } = await supabase
             .from('m_employees')
             .select('full_name, unit_id, role')
-            .eq('user_id', authUser.id)
+            .eq('user_id', effectiveId)
             .maybeSingle()
 
           const role = isSuperAdmin
@@ -168,15 +194,15 @@ function useAuth() {
               : (emp?.role || authRole || 'employee')
 
           const profile: UserProfile = {
-            id: authUser.id,
-            email: authUser.email || '',
+            id: effectiveId,
+            email,
             role: role as any,
-            full_name: emp?.full_name || authUser.user_metadata?.full_name || (isSuperAdminKepegawaian ? 'Superadmin Kepegawaian' : 'Admin Sistem'),
-            unit_id: emp?.unit_id,
+            full_name: emp?.full_name || authUser?.user_metadata?.full_name || initialUser?.full_name || (isSuperAdminKepegawaian ? 'Superadmin Kepegawaian' : 'Admin Sistem'),
+            unit_id: emp?.unit_id || initialUser?.unit_id,
           }
 
           try {
-            sessionStorage.setItem(SIDEBAR_PROFILE_CACHE_KEY, JSON.stringify({ id: authUser.id, ts: Date.now(), profile }))
+            sessionStorage.setItem(SIDEBAR_PROFILE_CACHE_KEY, JSON.stringify({ id: effectiveId, ts: Date.now(), profile }))
           } catch {}
 
           setUser(profile)
@@ -187,7 +213,7 @@ function useAuth() {
         setLoading(false)
       }
     })()
-  }, [])
+  }, [initialUser])
 
   return { user, loading }
 }
@@ -397,9 +423,9 @@ const SidebarInner = memo(function SidebarInner({
 
 // ── Sidebar Component ─────────────────────────────────────────────────────────
 
-export default function Sidebar() {
+export default function Sidebar({ initialUser }: { initialUser?: UserProfile | null }) {
   const pathname = usePathname()
-  const { user, loading } = useAuth()
+  const { user, loading } = useAuth(initialUser)
 
   const { settings } = useSettings()
   const [isCollapsed, setIsCollapsed] = useState(false)
@@ -507,7 +533,7 @@ export default function Sidebar() {
           isMobileOpen ? 'translate-x-0' : '-translate-x-full'
         )}
       >
-        {!mounted || loading ? <SkeletonContent /> : (
+        {!user && loading ? <SkeletonContent /> : (
           <SidebarInner
             isCollapsed={false}
             setIsCollapsed={noop}
@@ -533,7 +559,7 @@ export default function Sidebar() {
           mounted && isCollapsed ? 'w-20' : 'w-[272px]'
         )}
       >
-        {!mounted || loading ? <SkeletonContent /> : (
+        {!user && loading ? <SkeletonContent /> : (
           <SidebarInner
             isCollapsed={isCollapsed}
             setIsCollapsed={setIsCollapsed}

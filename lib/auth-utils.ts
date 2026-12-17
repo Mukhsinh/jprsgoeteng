@@ -1,10 +1,12 @@
 import { User } from '@supabase/supabase-js'
 
 export const SUPERADMIN_EMAILS = [
+    'admin@goetengrs.com',
     'admin@sungaipenuh.com'
 ]
 
 export const SUPERADMIN_KEPEGAWAIAN_EMAILS = [
+    'pegawai@goetengrs.com',
     'pegawai@sungaipenuh.com'
 ]
 
